@@ -68,8 +68,8 @@ import sys
 import textwrap
 from pathlib import Path
 
-__version__ = "1.0.38"
-# Regenerated: 2026-10-11 9:06 PM PDT
+__version__ = "1.0.39"
+# Regenerated: 2026-11-11 10:40 PM PST
 # This timestamp updates on every regeneration of this file, independent of
 # __version__ above -- __version__ is bumped manually, only once a change has
 # been verified, so multiple regenerations can share the same version number
@@ -87,6 +87,10 @@ try:
     def info(msg):    console.print(f"[green]✔[/green] {msg}")
     def warn(msg):    console.print(f"[yellow]⚠[/yellow]  {msg}")
     def error(msg):   console.print(f"[red]✘[/red] {msg}")
+    # 1.0.39: a neutral marker for notes that are neither a completed step
+    # (✔) nor a problem (⚠), e.g. which driver jar the host scripts use
+    # (round 27 §8.1). markup=False: messages may contain [brackets].
+    def note(msg):    console.print(f"  • {msg}", markup=False, highlight=False)
     def ask(prompt, default=None):
         console.print()
         try:
@@ -110,6 +114,7 @@ except ImportError:
     def info(msg):    print(f"  [OK] {msg}")
     def warn(msg):    print(f"  [!!] {msg}")
     def error(msg):   print(f"  [XX] {msg}", file=sys.stderr)
+    def note(msg):    print(f"   -   {msg}")
     def ask(prompt, default=None):
         suffix = f" [{default}]" if default is not None else ""
         try:
@@ -348,6 +353,20 @@ def verbose_info(msg):
     """Print only when verbose mode is enabled."""
     if _VERBOSE:
         info(msg)
+
+
+def verbose_note(msg):
+    """Like verbose_info, but with the neutral note marker instead of a check mark."""
+    if _VERBOSE:
+        note(msg)
+
+
+def _as_bool(value) -> bool:
+    """Config-file flags may arrive as JSON booleans or as strings ("false",
+    "no", "0"). bool("false") is True, so strings are interpreted (1.0.39)."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y", "on")
+    return bool(value)
 
 
 # ==============================================================================
@@ -638,6 +657,27 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
             cfg["effective_schema"] = _db_schema
         # both blank — no default imposed for Snowflake
 
+    elif cfg.get("url_db_type") == "DATABRICKS":
+        # 1.0.39: Databricks names the default schema with ConnSchema= in the
+        # URL. The schema also scopes table listing and JDX's metadata calls
+        # (schema= on the JDX_DATABASE line, see generate_template_config):
+        # unscoped, a table name that also exists in another visible schema
+        # (e.g. "orders" in samples.tpch*) merges both tables' columns.
+        _dbx_schema = _jdbc_url_property(cfg["jdbc_url"], "ConnSchema")
+        _db_schema  = cfg["db_schema"]
+        if not _db_schema and _dbx_schema:
+            cfg["effective_schema"] = _dbx_schema
+            verbose_info(f"Databricks: effective_schema taken from ConnSchema= in the URL: {_dbx_schema}")
+        elif _db_schema and _dbx_schema and _db_schema.lower() != _dbx_schema.lower():
+            error(f"Databricks schema mismatch: db_schema='{_db_schema}' differs from "
+                  f"ConnSchema='{_dbx_schema}' in the JDBC URL.")
+            error("These must match. Either align them or remove one.")
+            sys.exit(1)
+        elif not _db_schema:
+            warn("Databricks: neither db_schema nor ConnSchema= in jdbc_url is set. Table names that "
+                 "also exist in other schemas you can see (e.g. samples.tpch.orders) will mix their "
+                 "columns into your classes. Set db_schema (or ConnSchema= and ConnCatalog=).")
+
     # FA1: host_effective_jdbc_url mirrors effective_jdbc_url but built from
     # host_jdbc_url instead of the (possibly Docker-rewritten) jdbc_url.
     # effective_jdbc_url is always constructed as jdbc_url + an optional
@@ -655,6 +695,16 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
     # A value from the config file or CLI flag is only accepted if it is non-empty;
     # an empty string in the config file is treated the same as a missing value.
     _creds_required = cfg["url_db_type"] != "SQLITE"
+    # 1.0.39: the CData Excel driver uses no database login (round 28: a blank
+    # db_user was rejected in --yes mode). Databricks with OAuth (AuthMech=11)
+    # authenticates with OAuth properties, not a user/password pair. JDX gets
+    # the noName/noPassword placeholders in both cases.
+    if cfg["url_db_type"] == "EXCEL":
+        _creds_required = False
+    elif (cfg["url_db_type"] == "DATABRICKS"
+          and _jdbc_url_property(cfg["jdbc_url"], "AuthMech").strip() == "11"):
+        _creds_required = False
+    cfg["_creds_required"] = _creds_required
 
     # Some drivers (e.g. CData: jdbc:splunk:User=...;Password=...;...) carry the
     # credentials inside the JDBC URL itself. If db_user / db_password are not set
@@ -682,7 +732,7 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
                 error("  Set db_user in the config file or via --db-user.")
                 sys.exit(1)
         elif not _creds_required:
-            cfg["db_user"] = ""  # SQLite — no credentials needed
+            cfg["db_user"] = ""  # SQLite, Excel, Databricks OAuth — no credentials needed
         elif _YES:
             error("--yes mode: db_user is required for this database type but is not set in config.")
             error("  Set db_user in the config file or via --db-user.")
@@ -701,7 +751,7 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
                 error("  Set db_password in the config file or via --db-password.")
                 sys.exit(1)
         elif not _creds_required:
-            cfg["db_password"] = ""  # SQLite — no credentials needed
+            cfg["db_password"] = ""  # SQLite, Excel, Databricks OAuth — no credentials needed
         elif _YES:
             error("--yes mode: db_password is required for this database type but is not set in config.")
             error("  Set db_password in the config file or via --db-password.")
@@ -968,6 +1018,40 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
         verbose_info("credentials_via_env not set in config; defaulting to false (pre-E1 behavior).")
     else:
         cfg["credentials_via_env"] = bool(_credentials_via_env_arg)
+    # 1.0.39: env_connection_properties -- JDBC connection properties whose
+    # values the Gilhari container gets from JDX_DB_PROP_<name> environment
+    # variables (JDX after 5.30), e.g. ["OAuth2Secret"] for Databricks OAuth.
+    # Phase 3 removes them from the URL in the .docker.jdx and adds them to
+    # gilhari/orm_skyway.env and run_docker_app. A list or a comma-separated
+    # string; names are used exactly as written (drivers may be case-sensitive).
+    _ecp = getattr(args, "env_connection_properties", None) or []
+    if isinstance(_ecp, str):
+        _ecp = [x for x in (t.strip() for t in _ecp.split(",")) if x]
+    cfg["env_connection_properties"] = []
+    import re as _re_ecp
+    for _n in _ecp:
+        _n = str(_n).strip()
+        if not _n:
+            continue
+        if not _re_ecp.fullmatch(r'[A-Za-z_][A-Za-z0-9_.\-]*', _n):
+            error(f"env_connection_properties: {_n!r} is not a valid property name.")
+            sys.exit(1)
+        if _n.lower() in ("user", "password", "pwd"):
+            error(f"env_connection_properties: {_n!r} -- use credentials_via_env for the user and password.")
+            sys.exit(1)
+        if _n not in cfg["env_connection_properties"]:
+            cfg["env_connection_properties"].append(_n)
+    if cfg["env_connection_properties"]:
+        verbose_info("Connection properties supplied to the container by environment variables: "
+                     + ", ".join("JDX_DB_PROP_" + n for n in cfg["env_connection_properties"]))
+
+    # 1.0.39: opt-in until a JDX build reading the line is published; see
+    # _EXCEL_CONNECTION_PER_OPERATION_LINE.
+    cfg["excel_connection_per_operation"] = _as_bool(
+        getattr(args, "excel_connection_per_operation", False) or False)
+    if cfg["excel_connection_per_operation"] and cfg.get("url_db_type") == "EXCEL":
+        info(f"Excel: connection per operation on ({_EXCEL_CONNECTION_PER_OPERATION_LINE} "
+             "in the ORM specification; needs a JDX build after 5.30).")
     cfg["gilhari_host_port"] = int(
         getattr(args, "gilhari_host_port", None) or
         ask("Host port to expose Gilhari REST service on", "80")
@@ -1089,6 +1173,27 @@ import java.sql.*;
 import java.util.*;
 
 public class ListTablesHelper {
+
+    // Connection properties: JDX_DB_PROP_<name> environment variables (as JDX's own
+    // connections get them; user/password are not taken from there), plus user/password.
+    static java.util.Properties connProps(String user, String password) {
+        java.util.Properties p = new java.util.Properties();
+        for (java.util.Map.Entry<String, String> e : System.getenv().entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k != null && k.length() > 12 && k.regionMatches(true, 0, "JDX_DB_PROP_", 0, 12)
+                    && v != null && !v.isEmpty()) {
+                String name = k.substring(12);
+                if (!name.equalsIgnoreCase("user") && !name.equalsIgnoreCase("password")
+                        && !name.equalsIgnoreCase("pwd")) {
+                    p.setProperty(name, v);
+                }
+            }
+        }
+        if (user != null) p.setProperty("user", user);
+        if (password != null) p.setProperty("password", password);
+        return p;
+    }
     public static void main(String[] args) throws Exception {
         String url      = args[0];
         String user     = args[1];
@@ -1118,7 +1223,7 @@ public class ListTablesHelper {
         // reflects the fully-qualified name used by JDX.
         boolean qualifyWithSchema = dbType.equals("MSSQL") && schema != null;
 
-        Connection con = DriverManager.getConnection(url, user, password);
+        Connection con = DriverManager.getConnection(url, connProps(user, password));
         DatabaseMetaData meta = con.getMetaData();
         ResultSet rs = meta.getTables(catalog, schemaPattern, "%",
                                       new String[]{"TABLE", "VIEW"});
@@ -1154,6 +1259,30 @@ def _jdbc_url_property(url: str, name: str) -> str:
     return val
 
 
+def _append_jdbc_url_property(url: str, name: str, value: str) -> str:
+    """
+    Append name=value to a JDBC URL (1.0.39; generalizes the Excel ReadOnly=
+    injection of earlier versions). Handles JDX's quoted-URL form: the
+    property must land INSIDE the closing quote, or JDX's JDX_DATABASE parser
+    would read it as one of its own top-level fields. Uses '&' for a
+    '?'-query URL without ';', otherwise ';'. A trailing ';' is kept.
+    The caller checks first that the property isn't already present.
+    """
+    _quoted = len(url) >= 2 and url.startswith("'") and url.endswith("'")
+    _core = url[1:-1] if _quoted else url
+    _sep = "&" if "?" in _core and ";" not in _core else ";"
+    _trailing = ";" if (_sep == ";" and _core.endswith(";")) else ""
+    _core = _core.rstrip(";") + f"{_sep}{name}={value}{_trailing}"
+    return f"'{_core}'" if _quoted else _core
+
+
+def _has_jdbc_url_property(url: str, name: str) -> bool:
+    """True if the JDBC URL sets the property (case-insensitive name)."""
+    import re as _re
+    _u = _unquote_jdbc_url_for_direct_connection(url or "")
+    return bool(_re.search(r'(?:^|[:;?&])\s*' + _re.escape(name) + r'\s*=', _u, _re.IGNORECASE))
+
+
 def _strip_jdbc_url_credentials(url: str) -> str:
     """
     Remove user= / password= properties (case-insensitive name) from a JDBC
@@ -1167,6 +1296,22 @@ def _strip_jdbc_url_credentials(url: str) -> str:
     _out = _re.sub(r'(?i)(?<=[:;?&])\s*(?:user|password)\s*=[^;&\']*[;&]?', '', url or "")
     # A query string left empty or ending in a separator: tidy it up.
     _out = _re.sub(r'[?&]+(?=\'?$)', '', _out)
+    return _out
+
+
+def _strip_jdbc_url_properties(text: str, names: list) -> str:
+    """
+    Remove name=value properties (exact names, case-insensitive) from a JDBC
+    URL or a whole JDX_DATABASE line, in both the ';' and the '?'/'&' forms,
+    inside or outside JDX's quotes (1.0.39; generalizes
+    _strip_jdbc_url_credentials). Used for env_connection_properties, so those
+    values are not baked into the Docker image.
+    """
+    import re as _re
+    _out = text or ""
+    for _n in names or []:
+        _out = _re.sub(r'(?i)(?<=[:;?&])\s*' + _re.escape(_n) + r'\s*=[^;&\'\r\n]*[;&]?', '', _out)
+    _out = _re.sub(r'[?&]+(?=\'|;|$)', '', _out)
     return _out
 
 
@@ -1247,13 +1392,34 @@ CREATE_TEST_CONNECTION_JAVA = """\
 import java.sql.*;
 
 public class CreateTestConnectionHelper {
+
+    // Connection properties: JDX_DB_PROP_<name> environment variables (as JDX's own
+    // connections get them; user/password are not taken from there), plus user/password.
+    static java.util.Properties connProps(String user, String password) {
+        java.util.Properties p = new java.util.Properties();
+        for (java.util.Map.Entry<String, String> e : System.getenv().entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k != null && k.length() > 12 && k.regionMatches(true, 0, "JDX_DB_PROP_", 0, 12)
+                    && v != null && !v.isEmpty()) {
+                String name = k.substring(12);
+                if (!name.equalsIgnoreCase("user") && !name.equalsIgnoreCase("password")
+                        && !name.equalsIgnoreCase("pwd")) {
+                    p.setProperty(name, v);
+                }
+            }
+        }
+        if (user != null) p.setProperty("user", user);
+        if (password != null) p.setProperty("password", password);
+        return p;
+    }
     public static void main(String[] args) throws Exception {
         String url    = args[0];
         String user   = args[1];
         String pass   = args[2];
         String dbType = args.length > 3 ? args[3].toUpperCase() : "";
 
-        Connection con = DriverManager.getConnection(url, user, pass);
+        Connection con = DriverManager.getConnection(url, connProps(user, pass));
         // A read-only source (e.g. CData's Splunk driver) cannot hold JDX's
         // helper tables; report it and let the caller skip this step.
         boolean readOnly = false;
@@ -1362,9 +1528,17 @@ def ensure_jdxtestconnection(cfg: dict) -> bool:
             _reason = _first_sql_error_line(ret.stderr)
             warn("Could not create the JDXTestConnection table"
                  + (f" ({_reason})" if _reason else "") + "; continuing.")
-            warn("  The table is not needed with JDX 5.30 and later. With an older JDX on "
-                 "PostgreSQL, create it as the schema owner: CREATE TABLE JDXTestConnection (test INT)")
-            verbose_info(ret.stderr)
+            # 1.0.39: the PostgreSQL advice only for PostgreSQL (round 27 §5.4),
+            # and the driver's stack trace only with --verbose, as plain
+            # indented text (it used to go through the ✔ marker).
+            if cfg.get("url_db_type") == "POSTGRES":
+                warn("  The table is not needed with JDX 5.30 and later. With an older JDX on "
+                     "PostgreSQL, create it as the schema owner: CREATE TABLE JDXTestConnection (test INT)")
+            else:
+                warn("  The table is not needed with JDX 5.30 and later.")
+            if _VERBOSE and ret.stderr:
+                note("Driver output (--verbose):")
+                print("\n".join("      " + _l for _l in ret.stderr.rstrip().splitlines()))
             return True
         if ret.stdout and "READ_ONLY" in ret.stdout:
             return False
@@ -1629,7 +1803,7 @@ def review_class_names(selected_tables: list) -> dict:
     print("Press Enter with no input when done.")
 
     while True:
-        raw = ask("Rename [number name] or Enter to continue", "").strip()
+        raw = ask("Rename (number and new name) or press Enter to continue", "").strip()
         if not raw:
             break
         parts = raw.split(None, 1)
@@ -1665,6 +1839,72 @@ def review_class_names(selected_tables: list) -> dict:
             print(f"    {table:<30}  {cls}")
 
     return mapping
+
+
+# 1.0.39: JDX closes the database connection after every operation when it
+# uses an external transaction manager (it then also issues no commit or
+# rollback). For the CData Excel driver this is what we want: each connection
+# holds its own in-memory copy of the workbook, reads never go back to the
+# file, and close() saves that copy again, so a pooled long-lived connection
+# misses outside edits and several pooled connections overwrite each other's
+# writes (round 28b §2). Read by JDX's DatabaseInfo as its own mapping-file
+# line, which needs a JDX build with that change (after 5.30). On older JDX
+# the Gilhari start-up path appends unknown mapping-file keys to the JDBC URL,
+# which the CData driver rejects, so it is opt-in until then:
+#   "excel_connection_per_operation": true   (or --excel-connection-per-operation)
+_EXCEL_CONNECTION_PER_OPERATION_LINE = "JDX_USE_EXTERNAL_TX_MANAGER YES"
+
+
+def _excel_option_lines(cfg: dict) -> list:
+    """Standalone mapping-file lines ORM_Skyway writes after JDBC_DRIVER.
+    (Name kept from the first, Excel-only version; also covers Databricks.)
+
+    Databricks: JDX_IGNORE_TX_CALLS YES. The same setting is also on the
+    JDX_DATABASE line, which JDXSchema reads before its first connection.
+    The Gilhari start-up path (JDXSetup) rebuilds the connection string
+    without it, so at runtime JDX takes it from this line; DatabaseInfo
+    reads the mapping before setting up transactions on its first
+    connection (JDX after 5.30). An older JDX ignores the line, and since
+    the key is JDX-internal it never reaches the driver."""
+    if cfg.get("url_db_type") == "EXCEL" and cfg.get("excel_connection_per_operation"):
+        return [_EXCEL_CONNECTION_PER_OPERATION_LINE]
+    if cfg.get("url_db_type") == "DATABRICKS":
+        return ["JDX_IGNORE_TX_CALLS YES"]
+    return []
+
+
+def _ensure_option_lines(text: str, option_lines: list):
+    """Insert each "KEY value" line after the JDBC_DRIVER line (or, without
+    one, after the JDX_DATABASE line) unless the KEY already has a line.
+    Returns (new_text, list_of_lines_added). JDXSchema may or may not copy
+    such lines from the template .config into the .revjdx, so the .jdx and
+    .docker.jdx are checked with this as well."""
+    import re as _re
+    added = []
+    for opt in option_lines:
+        key = opt.split()[0]
+        if _re.search(r'(?m)^\s*' + _re.escape(key) + r'\b', text):
+            continue
+        lines = text.splitlines(keepends=True)
+        idx = None
+        for i, ln in enumerate(lines):
+            if ln.lstrip().startswith("JDBC_DRIVER "):
+                idx = i
+                break
+        if idx is None:
+            for i, ln in enumerate(lines):
+                if ln.lstrip().startswith("JDX_DATABASE "):
+                    idx = i
+                    break
+        if idx is None:
+            continue
+        eol = "\r\n" if lines[idx].endswith("\r\n") else "\n"
+        if not lines[idx].endswith(("\n", "\r")):
+            lines[idx] += eol
+        lines.insert(idx + 1, opt + eol)
+        text = "".join(lines)
+        added.append(opt)
+    return text, added
 
 
 def generate_template_config(cfg: dict, table_class_map: dict) -> Path:
@@ -1726,30 +1966,78 @@ def generate_template_config(cfg: dict, table_class_map: dict) -> Path:
     # the sheet's data, then CREATE fails because the generated SQL isn't
     # compatible with the CData driver. ReadOnly=True makes the driver reject
     # those statements outright instead of executing the destructive half.
-    if cfg.get("url_db_type") == "EXCEL" and "readonly=" not in _jdx_url.lower():
-        # Handle both the plain and quoted forms of _jdx_url. The quoted
-        # form ('jdbc:...;prop=val;') is JDX's own convention for protecting
-        # ';'-separated properties from JDX_DATABASE's own field separator
-        # (see _unquote_jdbc_url_for_direct_connection) -- CData's JDBC URLs
-        # are natively ';'-separated property lists, so Excel/CData users
-        # with more than one URL property are the most likely to need this
-        # form. The injected property must land INSIDE the closing quote,
-        # or it ends up as a bare, unquoted trailer that JDX's JDX_DATABASE
-        # parser would misread as one of its own top-level fields.
-        _quoted = (_jdx_url.startswith("'") and _jdx_url.endswith("'")
-                   and len(_jdx_url) >= 2)
-        _core = _jdx_url[1:-1] if _quoted else _jdx_url
-        _sep = "&" if "?" in _core and ";" not in _core else ";"
-        _core = _core.rstrip(";") + f"{_sep}ReadOnly=True"
-        _jdx_url = f"'{_core}'" if _quoted else _core
-        verbose_info("Excel/CData JDBC URL: added ReadOnly=True by default "
-                     "(prevents JDX schema-init from DROP/CREATE-ing the sheet; "
-                     "set ReadOnly=False explicitly in jdbc_url if you need write access).")
+    # Properties are added inside the closing quote of JDX's quoted-URL form
+    # (see _append_jdbc_url_property).
+    _extra_jdx_options = ""
+    if cfg.get("url_db_type") == "EXCEL":
+        if not _has_jdbc_url_property(_jdx_url, "ReadOnly"):
+            _jdx_url = _append_jdbc_url_property(_jdx_url, "ReadOnly", "True")
+            verbose_info("Excel/CData JDBC URL: added ReadOnly=True by default "
+                         "(prevents JDX schema-init from DROP/CREATE-ing the sheet; "
+                         "set ReadOnly=False explicitly in jdbc_url if you need write access).")
+        cfg["_excel_readonly"] = (_jdbc_url_property(_jdx_url, "ReadOnly").strip().lower()
+                                  in ("true", "1", "yes"))
+        # 1.0.39 (Excel rounds 28/28b): with the driver's default
+        # BufferChanges=True, writes are held in the connection's in-memory
+        # copy of the workbook and reach the file only when that connection
+        # is closed, which a pooled service connection practically never is.
+        # BufferChanges=False saves the workbook on every write statement.
+        # Not added to a read-only URL (nothing to save) or when set already.
+        if not cfg["_excel_readonly"] and not _has_jdbc_url_property(_jdx_url, "BufferChanges"):
+            _jdx_url = _append_jdbc_url_property(_jdx_url, "BufferChanges", "False")
+            info("Excel/CData JDBC URL: added BufferChanges=False (writes are saved to the "
+                 "workbook immediately; set BufferChanges= in jdbc_url to override).")
+        # 1.0.39: the driver's default type detection (ColumnFormat) reads the
+        # cells' number formats, and every save by the driver drops the
+        # built-in "0" format (round 28b A6), so a column's type could change
+        # after the first write. RowScan derives types from the values.
+        if not _has_jdbc_url_property(_jdx_url, "TypeDetectionScheme"):
+            _jdx_url = _append_jdbc_url_property(_jdx_url, "TypeDetectionScheme", "RowScan")
+            verbose_info("Excel/CData JDBC URL: added TypeDetectionScheme=RowScan "
+                         "(column types from cell values, not number formats).")
+
+    elif cfg.get("url_db_type") == "DATABRICKS":
+        # 1.0.39 (Databricks Connected Partner first pass, 2026-11-05):
+        # 1. UserAgentEntry identifies ORM_Skyway's queries in the workspace's
+        #    Query History (a Databricks partner-validation requirement).
+        #    Added only to JDX's quoted-URL form, the form Databricks URLs
+        #    with ';' properties need in a JDX_DATABASE line anyway.
+        if not _has_jdbc_url_property(_jdx_url, "UserAgentEntry"):
+            if _jdx_url.startswith("'") and _jdx_url.endswith("'"):
+                _jdx_url = _append_jdbc_url_property(
+                    _jdx_url, "UserAgentEntry", f"SoftwareTree_ORMSkyway/{__version__}")
+                verbose_info(f"Databricks JDBC URL: added UserAgentEntry=SoftwareTree_ORMSkyway/{__version__}.")
+            else:
+                warn("Databricks: jdbc_url has no UserAgentEntry= property. Enclose the URL in single "
+                     "quotes so ORM_Skyway can add it, or add "
+                     f"UserAgentEntry=SoftwareTree_ORMSkyway/{__version__} yourself.")
+        # 2. schema=: without it JDX's metadata calls are unscoped, and a
+        #    table name that also exists elsewhere (e.g. "orders" in the
+        #    samples.tpch* schemas every workspace can see) merges those
+        #    tables' columns into the class. JDXSetup passes schema= on to
+        #    the runtime as well.
+        if cfg.get("effective_schema"):
+            _extra_jdx_options += f";schema={cfg['effective_schema']}"
+        # 3. The driver does not support setAutoCommit(false)
+        #    (SQLFeatureNotSupportedException 10220), which JDX calls on every
+        #    new connection unless told to ignore transaction calls. Every
+        #    statement then commits on its own: a multi-statement write
+        #    (e.g. a customer with its orders) is not atomic on Databricks.
+        _extra_jdx_options += ";JDX_IGNORE_TX_CALLS=YES"
+        verbose_info("Databricks: JDX_DATABASE line gets "
+                     + _extra_jdx_options.lstrip(";").replace(";", ", ")
+                     + " (scoped metadata calls; the driver cannot turn autocommit off).")
+
     jdx_db_line = (
         f"JDX_DATABASE JDX:{_jdx_url};"
         f"USER={jdx_user};PASSWORD={jdx_password};"
         f"JDX_DBTYPE={cfg['db_type']};DEBUG_LEVEL={cfg['jdx_debug_level']}"
+        f"{_extra_jdx_options}"
     )
+
+    # 1.0.39: optional mapping-file lines after JDBC_DRIVER (read by JDX's
+    # DatabaseInfo; see _excel_option_lines).
+    _option_lines = _excel_option_lines(cfg)
 
     # JDXSchema writes .java files to JDX_OUTPUT_DIRECTORY (relative to cwd)
     # When package is blank, files go directly into src/
@@ -1765,6 +2053,7 @@ def generate_template_config(cfg: dict, table_class_map: dict) -> Path:
         "",
         jdx_db_line,
         f"JDBC_DRIVER {cfg['jdbc_driver_class']}",
+        *_option_lines,
         f"JDX_OUTPUT_DIRECTORY {src_out_dir}",
         # Omit JDX_OBJECT_MODEL_PACKAGE entirely when no package is specified
         *([f"JDX_OBJECT_MODEL_PACKAGE {cfg['object_model_package']}"] if cfg['object_model_package'] else []),
@@ -2321,6 +2610,29 @@ def _resolve_db_file_info(cfg: dict) -> dict:
     }
 
 
+def _rewrite_db_file_path_in_jdx(text: str, container_path: str) -> str:
+    """Replace the database file path in each JDX_DATABASE line of a .jdx
+    text with container_path, leaving everything else on the line as it is
+    (JDX's surrounding quotes, other URL properties, USER=, ...).
+
+    jdbc:excel:   the value of URI= (up to ';' or the closing quote)
+    jdbc:sqlite:, jdbc:h2:file:, jdbc:hsqldb:file:, jdbc:derby:
+                  the text after the sub-protocol, up to ';' or the quote
+    """
+    import re as _re
+    out = []
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("JDX_DATABASE "):
+            if _re.search(r'(?i)jdbc:excel:', line):
+                line = _re.sub(r'(?i)(\bURI\s*=\s*)[^;\'\r\n]*',
+                               lambda m: m.group(1) + container_path, line, count=1)
+            else:
+                line = _re.sub(r'(?i)(jdbc:(?:sqlite:|h2:file:|hsqldb:file:|derby:))[^;\'\r\n]*',
+                               lambda m: m.group(1) + container_path, line, count=1)
+        out.append(line)
+    return "".join(out)
+
+
 def create_docker_jdx(cfg: dict, config_path: Path) -> Path:
     """
     Create a Docker-specific ORM spec by copying the working .jdx file and
@@ -2348,15 +2660,18 @@ def create_docker_jdx(cfg: dict, config_path: Path) -> Path:
         db_info = _resolve_db_file_info(cfg)
         if db_info:
             cfg["_db_file_info"] = db_info  # pass to write_gilhari_artifacts
-            import re as _re3
-            # Replace the JDX_DATABASE line URL with the container URL
-            docker_text = _re3.sub(
-                r'(JDX_DATABASE\s+JDX:)([^;\n]+)(.*)',
-                lambda m: m.group(1) + db_info["container_db_url"] + m.group(3),
-                docker_text
-            )
+            # 1.0.39: rewrite only the file path inside the .jdx's own
+            # JDX_DATABASE line. Before, the URL up to its first ';' was
+            # replaced by a container URL rebuilt from jdbc_url, and the rest
+            # of the line kept: for a ';'-property URL (CData Excel) every
+            # property after the first appeared twice, and properties added
+            # in the .jdx (ReadOnly=, BufferChanges=, ...) were lost from the
+            # rebuilt part (Excel rounds 28 and 28b).
+            docker_text = _rewrite_db_file_path_in_jdx(
+                docker_text, f"{db_info['container_db_dir']}/{db_info['db_filename']}")
             info(f"Docker ORM spec created: {docker_jdx.name}")
-            verbose_info(f"  File-based DB URL rewritten to: {db_info['container_db_url']}")
+            verbose_info(f"  Database file path in the JDBC URL rewritten to: "
+                         f"{db_info['container_db_dir']}/{db_info['db_filename']}")
     else:
         # Network-based DB: replace localhost with host.docker.internal
         docker_text = _docker_safe_jdbc_url(docker_text)
@@ -2365,6 +2680,40 @@ def create_docker_jdx(cfg: dict, config_path: Path) -> Path:
             verbose_info(f"  localhost -> host.docker.internal  (for DB access from inside container)")
         else:
             info(f"Docker ORM spec created: {docker_jdx.name}  (no URL change needed)")
+
+    # 1.0.39: Excel connection-per-operation line (when on), in case the .jdx
+    # predates the setting or was kept from an earlier Phase 1.
+    _opt_lines = _excel_option_lines(cfg)
+    if _opt_lines:
+        docker_text, _added = _ensure_option_lines(docker_text, _opt_lines)
+        for _a in _added:
+            info(f"{docker_jdx.name}: added '{_a}' (not in {jdx.name}; add it there too for JDXDemo).")
+
+    # 1.0.39: Databricks counts queries per integration by UserAgentEntry. The
+    # service is Gilhari, not ORM_Skyway, so the .docker.jdx gets its own
+    # value. (Its version is the image's, which ORM_Skyway can't know.)
+    if cfg.get("url_db_type") == "DATABRICKS":
+        import re as _re5
+        docker_text = _re5.sub(r'(?i)(UserAgentEntry\s*=\s*)SoftwareTree_ORMSkyway(?:/[^;\'\s]*)?',
+                               lambda m: m.group(1) + "SoftwareTree_Gilhari", docker_text)
+
+    # 1.0.39: env_connection_properties are removed from the JDX_DATABASE line;
+    # the container gets them from JDX_DB_PROP_<name> (see write_gilhari_artifacts).
+    _ecp = cfg.get("env_connection_properties") or []
+    if _ecp:
+        _new_lines, _removed = [], False
+        for _line in docker_text.splitlines(keepends=True):
+            if _line.lstrip().startswith("JDX_DATABASE "):
+                _clean = _strip_jdbc_url_properties(_line, _ecp)
+                if _clean != _line:
+                    _removed = True
+                _line = _clean
+            _new_lines.append(_line)
+        docker_text = "".join(_new_lines)
+        if _removed:
+            info(f"{docker_jdx.name}: {', '.join(_ecp)} removed from the JDBC URL; the container gets "
+                 f"{'it' if len(_ecp) == 1 else 'them'} from "
+                 + ", ".join("JDX_DB_PROP_" + n for n in _ecp) + ".")
 
     # E1: Credentials out of the Docker image -- opt-in via credentials_via_env.
     # The working .jdx carries real db_user/db_password so JDXDemo and local
@@ -2588,6 +2937,19 @@ def discover_classes_from_bin(cfg: dict) -> list:
     if not top_level:
         warn(f"No .class files found in {bin_pkg.relative_to(root)}")
     return top_level
+
+
+def _container_env_vars(cfg: dict) -> list:
+    """Environment variables the Gilhari container needs from gilhari/orm_skyway.env
+    or the shell (1.0.39): JDX_DB_USER / JDX_DB_PASSWORD with credentials_via_env
+    (unless the database needs no login), and JDX_DB_PROP_<name> for each
+    env_connection_properties entry."""
+    _vars = []
+    if cfg.get("credentials_via_env", False) and cfg.get("_creds_required",
+                                                          cfg.get("url_db_type") != "SQLITE"):
+        _vars += ["JDX_DB_USER", "JDX_DB_PASSWORD"]
+    _vars += ["JDX_DB_PROP_" + n for n in (cfg.get("env_connection_properties") or [])]
+    return _vars
 
 
 def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
@@ -2952,7 +3314,11 @@ def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
     # cd is added either, so the script is byte-for-byte what it was before
     # this feature existed. Only relevant for DB types that need credentials
     # (SQLite doesn't).
-    _creds_required = cfg.get("credentials_via_env", False) and cfg.get("url_db_type") != "SQLITE"
+    # 1.0.39: the same env-file mechanism also carries env_connection_properties
+    # (JDX_DB_PROP_<name>), and the user/password variables are left out for
+    # databases that need none (SQLite, Excel, Databricks OAuth).
+    _env_vars = _container_env_vars(cfg)
+    _creds_required = bool(_env_vars)
     _env_file_rel = f"{GILHARI_DIR}/orm_skyway.env"   # root-relative
     _env_file_path = root / GILHARI_DIR / "orm_skyway.env"
 
@@ -2971,31 +3337,43 @@ def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
                 "# putting them in config/*.docker.jdx or gilhari_service.config, both of\n"
                 "# which get ADD'd into an image layer). Do NOT commit this file --\n"
                 "# it's listed in .gitignore.\n"
-                "JDX_DB_USER=\n"
-                "JDX_DB_PASSWORD=\n",
+                + "".join(f"{_v}=\n" for _v in _env_vars),
                 encoding="utf-8"
             )
-            info(f"Written: {_env_file_rel}  (fill in JDX_DB_USER / JDX_DB_PASSWORD before running run_docker_app)")
+            info(f"Written: {_env_file_rel}  (fill in {' / '.join(_env_vars)} before running run_docker_app)")
         else:
-            verbose_info(f"{_env_file_rel} already exists — not overwritten.")
+            # Keep the user's values; add lines for variables the file lacks
+            # (e.g. after env_connection_properties was added to the config).
+            _existing = _env_file_path.read_text(encoding="utf-8")
+            _missing = [_v for _v in _env_vars
+                        if not any(_l.strip().startswith(_v + "=") for _l in _existing.splitlines())]
+            if _missing:
+                with _env_file_path.open("a", encoding="utf-8") as _ef:
+                    if _existing and not _existing.endswith("\n"):
+                        _ef.write("\n")
+                    _ef.write("".join(f"{_v}=\n" for _v in _missing))
+                info(f"Added {', '.join(_missing)} to {_env_file_rel} (fill in before running run_docker_app).")
+            else:
+                verbose_info(f"{_env_file_rel} already exists — not overwritten.")
 
         _selflocate_cmd = 'cd /d "%~dp0.."\r\n'
         _selflocate_sh  = 'cd "$(dirname "$0")/.."\n'
-        _creds_flags_cmd = f' --env-file {_env_file_rel} -e JDX_DB_USER -e JDX_DB_PASSWORD'
-        _creds_flags_sh  = f' --env-file {_env_file_rel} -e JDX_DB_USER -e JDX_DB_PASSWORD'
+        _e_flags = "".join(f" -e {_v}" for _v in _env_vars)
+        _creds_flags_cmd = f' --env-file {_env_file_rel}{_e_flags}'
+        _creds_flags_sh  = f' --env-file {_env_file_rel}{_e_flags}'
         # Phase 3 always writes the env file (as an empty template), so the
         # check is for a non-empty value in it, not just for the file.
         # findstr needs a backslash path: with gilhari/orm_skyway.env it reads
         # /orm_skyway.env as an option, cannot open the file and the warning
         # always fires (found on Windows, 1.0.36 testing). docker accepts both.
         _env_file_rel_win = _env_file_rel.replace('/', '\\')
-        _creds_warn_cmd = (
-            f'findstr /R /C:"^JDX_DB_USER=." "{_env_file_rel_win}" >nul 2>&1 || if not defined JDX_DB_USER echo WARNING: JDX_DB_USER is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up.\r\n'
-            f'findstr /R /C:"^JDX_DB_PASSWORD=." "{_env_file_rel_win}" >nul 2>&1 || if not defined JDX_DB_PASSWORD echo WARNING: JDX_DB_PASSWORD is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up.\r\n'
+        _creds_warn_cmd = "".join(
+            f'findstr /R /C:"^{_v}=." "{_env_file_rel_win}" >nul 2>&1 || if not defined {_v} echo WARNING: {_v} is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up.\r\n'
+            for _v in _env_vars
         )
-        _creds_warn_sh = (
-            f'if [ -z "$JDX_DB_USER" ] && ! grep -Eq "^JDX_DB_USER=.+" "{_env_file_rel}" 2>/dev/null; then echo "⚠ JDX_DB_USER is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up."; fi\n'
-            f'if [ -z "$JDX_DB_PASSWORD" ] && ! grep -Eq "^JDX_DB_PASSWORD=.+" "{_env_file_rel}" 2>/dev/null; then echo "⚠ JDX_DB_PASSWORD is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up."; fi\n'
+        _creds_warn_sh = "".join(
+            f'if [ -z "${_v}" ] && ! grep -Eq "^{_v}=.+" "{_env_file_rel}" 2>/dev/null; then echo "⚠ {_v} is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up."; fi\n'
+            for _v in _env_vars
         )
 
     # ── run_docker_app.cmd / run_docker_app.sh ────────────────────────────────
@@ -3161,7 +3539,7 @@ def print_summary(cfg: dict, config_path: Path, table_class_map: dict):
     header("Workflow Complete - Summary" if not docker_build_failed else "Workflow INCOMPLETE — Docker Build Failed")
     if docker_build_failed:
         warn(
-            f"⚠ Docker image was NOT built — the 'docker build' step failed. "
+            f"Docker image was NOT built — the 'docker build' step failed. "
             f"Run {GILHARI_DIR}\\build.cmd (Windows) or ./{GILHARI_DIR}/build.sh (macOS/Linux) manually before Phase 4."
         )
     elif not docker_built:
@@ -3280,6 +3658,17 @@ def build_arg_parser():
                                                  "Required together with --docker-hostname above. When set, "
                                                  "the container also gets its own Docker network (see "
                                                  "--docker-network).")
+    p.add_argument("--env-connection-properties",
+                   help="Comma-separated JDBC connection property names (e.g. OAuth2Secret) whose values the "
+                        "Gilhari container gets from JDX_DB_PROP_<name> environment variables instead of the "
+                        "image: removed from the URL in the .docker.jdx, added to gilhari/orm_skyway.env and "
+                        "run_docker_app. Needs a JDX build after 5.30. Config file: "
+                        "\"env_connection_properties\": [\"OAuth2Secret\"]")
+    p.add_argument("--excel-connection-per-operation", action="store_true",
+                   help="Excel (CData driver) only: write JDX_USE_EXTERNAL_TX_MANAGER YES into the ORM "
+                        "specification, so JDX opens the workbook for each operation and closes it "
+                        "afterwards (sees outside edits; no second in-memory copy overwriting writes). "
+                        "Needs a JDX build after 5.30. Config file: \"excel_connection_per_operation\": true")
     p.add_argument("--docker-network", help="Docker network for the service container. Default: none (Docker's "
                                              "default bridge) unless --docker-mac-address is set, in which case "
                                              "a per-service network named <docker_image_name>-net is created and "
@@ -3372,12 +3761,33 @@ CREATE_JDXMETADATA_TABLE_JAVA = """\
 import java.sql.*;
 
 public class CreateJdxMetadataHelper {
+
+    // Connection properties: JDX_DB_PROP_<name> environment variables (as JDX's own
+    // connections get them; user/password are not taken from there), plus user/password.
+    static java.util.Properties connProps(String user, String password) {
+        java.util.Properties p = new java.util.Properties();
+        for (java.util.Map.Entry<String, String> e : System.getenv().entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k != null && k.length() > 12 && k.regionMatches(true, 0, "JDX_DB_PROP_", 0, 12)
+                    && v != null && !v.isEmpty()) {
+                String name = k.substring(12);
+                if (!name.equalsIgnoreCase("user") && !name.equalsIgnoreCase("password")
+                        && !name.equalsIgnoreCase("pwd")) {
+                    p.setProperty(name, v);
+                }
+            }
+        }
+        if (user != null) p.setProperty("user", user);
+        if (password != null) p.setProperty("password", password);
+        return p;
+    }
     public static void main(String[] args) throws Exception {
         String url    = args[0];
         String user   = args[1];
         String pass   = args[2];
 
-        Connection con = DriverManager.getConnection(url, user, pass);
+        Connection con = DriverManager.getConnection(url, connProps(user, pass));
         // Always use a metadata existence check rather than
         // CREATE TABLE IF NOT EXISTS: some JDBC drivers (e.g. CData's Excel
         // driver, which maps CREATE TABLE to creating a new sheet) don't
@@ -3442,6 +3852,33 @@ def ensure_jdxmetadata_table_excel(cfg: dict):
 
     header("Phase 1 - Step 4b - Excel: Pre-create JDXMetadata Table")
 
+    # 1.0.39: creating the sheet makes the driver save the whole workbook,
+    # and every save by the driver changes cell formatting (it drops the
+    # built-in "0" number format, round 28b A6). So: nothing to do when the
+    # workbook already has the sheet (checked in the file itself for
+    # .xlsx/.xlsm), and otherwise a backup of the untouched workbook first.
+    _wb = _excel_workbook_path(cfg)
+    if _wb is not None and _wb.is_file():
+        _sheets = _xlsx_sheet_names(_wb) if _wb.suffix.lower() in (".xlsx", ".xlsm") else None
+        if _sheets is not None and any(n.lower() == "jdxmetadata" for n in _sheets):
+            info(f"{_wb.name} already has a JDXMetadata sheet; nothing to create.")
+            return
+        _backup = _wb.with_name(f"{_wb.stem}.before_orm_skyway{_wb.suffix}")
+        if _backup.exists():
+            note(f"Workbook backup already exists, kept as it is: {_backup.name}")
+        else:
+            try:
+                shutil.copy2(str(_wb), str(_backup))
+                info(f"Workbook backed up before the driver saves it: {_backup.name}")
+            except OSError as _ex:
+                warn(f"Could not back up the workbook ({_ex}); continuing.")
+        note("Creating the JDXMetadata sheet makes the driver save the workbook, which can change "
+             "cell number formats. To avoid that, add a sheet named JDXMetadata yourself before "
+             "Phase 1, with the header row: jdxORMId, jdxTimestamp, jdxMetaVersionId, "
+             "jdxMetaFileName, jdxMetaInfo.")
+    elif _wb is not None:
+        verbose_note(f"Workbook not found at {_wb} from here; no backup made.")
+
     tmp = cfg["project_root"] / ".tmp_helper"
     tmp.mkdir(parents=True, exist_ok=True)
 
@@ -3486,6 +3923,103 @@ def ensure_jdxmetadata_table_excel(cfg: dict):
         if tmp.exists():
             shutil.rmtree(str(tmp))
             verbose_info("Cleaned up .tmp_helper/ directory (JDXMetadata pre-create step).")
+
+
+def _excel_workbook_path(cfg: dict):
+    """The workbook file named by URI= in an Excel JDBC URL, as a Path
+    relative to this process's working directory (where the Java helpers
+    run), or None when there is no local file path."""
+    uri = _jdbc_url_property(cfg.get("jdbc_url", ""), "URI")
+    if not uri or "://" in uri:
+        return None
+    p = Path(uri.replace("\\", "/"))
+    return p if p.is_absolute() else (Path.cwd() / p)
+
+
+def _xlsx_sheet_names(path: Path) -> list:
+    """Sheet names of an .xlsx/.xlsm workbook (read from xl/workbook.xml),
+    or None if the file can't be read that way (e.g. .xls, .csv)."""
+    import re as _re
+    import zipfile as _zf
+    try:
+        with _zf.ZipFile(str(path)) as z:
+            xml = z.read("xl/workbook.xml").decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    return _re.findall(r'<(?:\w+:)?sheet\b[^>]*?\bname="([^"]*)"', xml)
+
+
+def _excel_fixup_jdx(cfg: dict, jdx_path: Path):
+    """Excel-specific adjustments to the working .jdx after reverse
+    engineering (1.0.39). The .revjdx stays as JDXSchema wrote it.
+
+    1. The connection-per-operation line, when that option is on and
+       JDXSchema did not copy it from the template .config.
+    2. A class whose PRIMARY_KEY is the driver's RowId pseudo-column gets
+       RDBMS_GENERATED RowId. The driver reports RowId as the table's key
+       but not as auto-increment or generated (round 28b A1), so without
+       this JDX puts RowId into every INSERT and the driver rejects it.
+    """
+    import re as _re
+    text = jdx_path.read_text(encoding="utf-8")
+    new_text, _added = _ensure_option_lines(text, _excel_option_lines(cfg))
+    for _a in _added:
+        info(f"{jdx_path.name}: added '{_a}' (not copied from the template config by JDXSchema).")
+
+    lines = new_text.splitlines(keepends=True)
+    out, changed = [], []
+    block_cls, pk_idx, rg_idx, block_has_rowid_rg, pk_is_rowid = None, None, None, False, None
+
+    def _flush():
+        if block_cls and pk_is_rowid and not block_has_rowid_rg:
+            if rg_idx is not None:
+                out[rg_idx] = out[rg_idx].rstrip("\r\n").rstrip() + f" {pk_is_rowid}" + (
+                    "\r\n" if out[rg_idx].endswith("\r\n") else "\n")
+            else:
+                _pk_line = out[pk_idx]
+                _indent = _pk_line[:len(_pk_line) - len(_pk_line.lstrip())]
+                _eol = "\r\n" if _pk_line.endswith("\r\n") else "\n"
+                out.insert(pk_idx + 1, f"{_indent}RDBMS_GENERATED {pk_is_rowid}{_eol}")
+            changed.append(block_cls)
+
+    for ln in lines:
+        st = ln.strip()
+        m = _re.match(r'^CLASS\s+\.?([\w.$]+)\s+TABLE\b', st)
+        if m:
+            block_cls, pk_idx, rg_idx, block_has_rowid_rg, pk_is_rowid = m.group(1), None, None, False, None
+            out.append(ln)
+            continue
+        if block_cls is not None and st.startswith(";"):
+            _flush()
+            block_cls = None
+            out.append(ln)
+            continue
+        if block_cls is not None:
+            mpk = _re.match(r'^PRIMARY_KEY\s+(.*)$', st)
+            if mpk:
+                toks = mpk.group(1).split()
+                pk_idx = len(out)
+                if len(toks) == 1 and toks[0].lower() == "rowid":
+                    pk_is_rowid = toks[0]
+            mrg = _re.match(r'^RDBMS_GENERATED\s+(.*)$', st)
+            if mrg:
+                rg_idx = len(out)
+                if any(t.lower() == "rowid" for t in mrg.group(1).split()):
+                    block_has_rowid_rg = True
+        out.append(ln)
+    if block_cls is not None:
+        _flush()
+
+    final = "".join(out)
+    if final != text:
+        jdx_path.write_text(final, encoding="utf-8")
+    for cls in changed:
+        warn(f"Excel: class {cls} uses the driver's RowId pseudo-column as its primary key. "
+             f"Added 'RDBMS_GENERATED RowId' to {jdx_path.name} so that inserts leave RowId to the driver.")
+    if changed:
+        warn("  Phase 2: RowId is the row's position in the sheet and can change when rows are inserted "
+             "or deleted. If the sheet has a column with unique values, make it the key "
+             "(e.g. 'PRIMARY_KEY ID') and keep 'RDBMS_GENERATED RowId', then recompile.")
 
 
 def run_phase1(cfg: dict, args) -> tuple:
@@ -3545,7 +4079,8 @@ def run_phase1(cfg: dict, args) -> tuple:
             # 1.0.38: worded as a plain statement of which jar the host-side scripts
             # use (the jar copied into config/ in Step 8 above), not as a check-marked
             # "not found" (Splunk round 26 §5.1).
-            verbose_info(f"Host-side scripts (setEnvironment, JDXDemo) will use the driver copied into the project: {_fallback}")
+            # 1.0.39: neutral note marker instead of ✔ (round 27 §8.1).
+            verbose_note(f"Host-side scripts (setEnvironment, JDXDemo) will use the driver copied into the project: {_fallback}")
             cfg["host_jdbc_driver_jar"] = _fallback
 
     # 1c - write helper scripts
@@ -3563,6 +4098,15 @@ def run_phase1(cfg: dict, args) -> tuple:
             # 1e - copy .revjdx -> .jdx
             jdx_path = copy_revjdx_to_jdx(config_path)
             cfg["jdx_path"] = jdx_path
+            if cfg.get("url_db_type") == "EXCEL" and jdx_path.is_file():
+                _excel_fixup_jdx(cfg, jdx_path)
+            elif cfg.get("url_db_type") == "DATABRICKS" and jdx_path.is_file():
+                _t = jdx_path.read_text(encoding="utf-8")
+                _t2, _added = _ensure_option_lines(_t, _excel_option_lines(cfg))
+                if _added:
+                    jdx_path.write_text(_t2, encoding="utf-8")
+                    for _a in _added:
+                        info(f"{jdx_path.name}: added '{_a}' (not copied from the template config by JDXSchema).")
         else:
             warn(f"Skipping. Run {SCRIPTS_DIR}/JDXReverseEngineer.bat / .sh manually later.")
             warn("Then copy the .revjdx to a .jdx file for downstream use.")
@@ -3588,6 +4132,17 @@ def run_phase1(cfg: dict, args) -> tuple:
     if jdx_path and compiled:
         if ensure_jdxtestconnection(cfg):
             ensure_jdxmetadata_via_jdxschema(cfg, jdx_path, all_tables)
+        elif cfg.get("url_db_type") == "EXCEL":
+            # 1.0.39: the CData Excel driver reports every connection as
+            # read-only (Connection.isReadOnly() is always true, round 28b
+            # A1), whatever ReadOnly= says, so say what the URL actually sets.
+            info("Excel: skipping the JDXTestConnection and JDXMetadata steps here (JDXMetadata "
+                 "was handled in Step 4b).")
+            if cfg.get("_excel_readonly"):
+                note("The generated JDBC URL has ReadOnly=True: the service can read the workbook "
+                     "but not write to it. Set ReadOnly=False in jdbc_url to allow writes.")
+            else:
+                note("The generated JDBC URL has ReadOnly=False: the service can write to the workbook.")
         else:
             info("The database connection is read-only; skipping creation of the JDXTestConnection "
                  "and JDXMetadata tables (not needed when the mapping is read from the .jdx file).")
@@ -4059,6 +4614,10 @@ def write_curl_write_scripts(cfg: dict, class_names: list):
                          if k not in rdbms_gen and k not in pk}
         if not update_attribs:
             update_attribs = attribs
+        if not update_attribs:
+            # 1.0.39: no VIRTUAL_ATTRIB found for the class (e.g. a hand-written
+            # .jdx without them): a placeholder instead of StopIteration.
+            return '[\\"field1\\", \\"value1\\"]' if cmd else '["field1", "value1"]'
         first_k, first_v = next(iter(update_attribs.items()))
         if cmd:
             return f'[\\"{ first_k}\\", {_curl_placeholder_cmd(first_v)}]'
@@ -4292,7 +4851,7 @@ def write_curl_scripts(cfg: dict, class_names: list):
     gitignore_path = root / ".gitignore"
     # Recomputed here rather than reused from write_gilhari_artifacts -- this
     # is a separate function, those locals aren't in scope.
-    _creds_required = cfg.get("credentials_via_env", False) and cfg.get("url_db_type") != "SQLITE"
+    _creds_required = bool(_container_env_vars(cfg))
     _env_file_rel = f"{GILHARI_DIR}/orm_skyway.env"
     _env_file_gitignore_block = (
         "\n"
@@ -4461,7 +5020,7 @@ def run_phase3(cfg: dict):
     header("Phase 3 Complete - Summary" if not docker_build_failed else "Phase 3 INCOMPLETE — Docker Build Failed")
     if docker_build_failed:
         warn(
-            f"⚠ Docker image was NOT built — the 'docker build' step above failed. "
+            f"Docker image was NOT built — the 'docker build' step above failed. "
             f"Run {GILHARI_DIR}\\build.cmd (Windows) or ./{GILHARI_DIR}/build.sh (macOS/Linux) manually before Phase 4."
         )
     elif not docker_built:
@@ -4777,6 +5336,8 @@ def main():
             "gilhari_host_port": "gilhari_host_port",
             "embed_db_file_in_microservice": "embed_db_file_in_microservice",
             "credentials_via_env": "credentials_via_env",
+            "excel_connection_per_operation": "excel_connection_per_operation",
+            "env_connection_properties": "env_connection_properties",
             "docker_platform":   "docker_platform",
             "gilhari_base_image": "gilhari_base_image",
             "docker_mac_address": "docker_mac_address",
@@ -4791,9 +5352,9 @@ def main():
 
     # Set verbose mode — CLI --verbose flag or "verbose": true in config file
     global _VERBOSE
-    _VERBOSE = bool(getattr(args, "verbose", False))
+    _VERBOSE = _as_bool(getattr(args, "verbose", False))
     global _YES
-    _YES     = bool(getattr(args, "yes",     False))
+    _YES     = _as_bool(getattr(args, "yes",     False))
 
     phase = args.phase   # "1", "3", "1+3", or "introspect"
     info(f"Running phase: {phase}")
