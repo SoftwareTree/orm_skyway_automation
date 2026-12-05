@@ -68,8 +68,8 @@ import sys
 import textwrap
 from pathlib import Path
 
-__version__ = "1.0.39"
-# Regenerated: 2026-11-11 10:40 PM PST
+__version__ = "1.0.41"
+# Regenerated: 2026-12-04 7:30 PM PST
 # This timestamp updates on every regeneration of this file, independent of
 # __version__ above -- __version__ is bumped manually, only once a change has
 # been verified, so multiple regenerations can share the same version number
@@ -1045,13 +1045,19 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
         verbose_info("Connection properties supplied to the container by environment variables: "
                      + ", ".join("JDX_DB_PROP_" + n for n in cfg["env_connection_properties"]))
 
-    # 1.0.39: opt-in until a JDX build reading the line is published; see
-    # _EXCEL_CONNECTION_PER_OPERATION_LINE.
-    cfg["excel_connection_per_operation"] = _as_bool(
-        getattr(args, "excel_connection_per_operation", False) or False)
-    if cfg["excel_connection_per_operation"] and cfg.get("url_db_type") == "EXCEL":
-        info(f"Excel: connection per operation on ({_EXCEL_CONNECTION_PER_OPERATION_LINE} "
-             "in the ORM specification; needs a JDX build after 5.30).")
+    # 1.0.40: on by default (Gilhari 0.8.12 / JDX 5.31 read the line; verified in
+    # Excel round 28c). "excel_connection_per_operation": false or
+    # --no-excel-connection-per-operation turns it off (needed only with an
+    # older Gilhari image, which would pass the key on to the CData driver).
+    _ecpo = getattr(args, "excel_connection_per_operation", None)
+    cfg["excel_connection_per_operation"] = True if _ecpo is None else _as_bool(_ecpo)
+    if cfg.get("url_db_type") == "EXCEL":
+        if cfg["excel_connection_per_operation"]:
+            info(f"Excel: connection per operation ({_EXCEL_CONNECTION_PER_OPERATION_LINE} "
+                 "in the ORM specification; needs Gilhari 0.8.12 / JDX 5.31 or later).")
+        else:
+            warn("Excel: connection per operation is off. The service keeps workbook connections open: "
+                 "edits made outside the service are not seen until a restart.")
     cfg["gilhari_host_port"] = int(
         getattr(args, "gilhari_host_port", None) or
         ask("Host port to expose Gilhari REST service on", "80")
@@ -1109,7 +1115,13 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
     _is_cdata = (cfg.get("url_db_type") == "EXCEL"
                  or "jdbc:splunk:" in cfg.get("jdbc_url", "").lower()
                  or "cdata" in (cfg.get("jdbc_driver_class") or "").lower())
-    if _is_cdata and not (cfg["docker_mac_address"] and cfg["docker_hostname"]):
+    # 1.0.41: a CData runtime key (RTK=... in the URL, or RTK in env_connection_properties)
+    # replaces the node-locked licence: no pins are needed (Splunk round 29, §4.2, §4.4).
+    _has_rtk = ("rtk=" in _unquote_jdbc_url_for_direct_connection(cfg.get("jdbc_url", "")).lower()
+                or any(n.upper() == "RTK" for n in cfg.get("env_connection_properties", [])))
+    if _is_cdata and _has_rtk:
+        verbose_info("CData runtime key (RTK) configured: no hostname/MAC pinning needed.")
+    if _is_cdata and not _has_rtk and not (cfg["docker_mac_address"] and cfg["docker_hostname"]):
         warn("CData JDBC driver: its license is node-locked to a hostname AND MAC address, so the "
              "container's --hostname and --mac-address must be pinned or every data request fails "
              "(while the health check still reports healthy). Use the hostname and MAC address that "
@@ -1566,7 +1578,7 @@ _METADATA_JDX = {
     "DB2":      "jdxMetadata_db2.jdx",
     "SNOWFLAKE":"jdxMetadata.jdx",
     "MARIADB":  "jdxMetadata_mysql.jdx",   # MySQL-compatible
-    "DATABRICKS":"jdxMetadata.jdx",
+    "DATABRICKS":"jdxMetadata_databricks.jdx", # 1.0.40: STRING types; see _DATABRICKS_METADATA_JDX_TEXT
     "SPANNER":  "jdxMetadata_postgres.jdx", # PostgreSQL-compatible
     "CLOUDSPANNER":"jdxMetadata.jdx",        # reserved for future
     "COCKROACHDB":"jdxMetadata_postgres.jdx",# PostgreSQL-compatible
@@ -1579,6 +1591,77 @@ _METADATA_JDX = {
     "MSACCESS": "jdxMetadata_Access.jdx",    # MS Access proper, same template
     "GENERIC":  "jdxMetadata.jdx",           # generic/unknown databases
 }
+
+# 1.0.40: Databricks SQL rejects JDX's generic metadata DDL ("jdxMetaInfo text NULL":
+# no TEXT type, and an explicit NULL after a column type is a PARSE_SYNTAX_ERROR).
+# The generated .jdx / .docker.jdx name jdxMetadata_databricks.jdx (STRING types),
+# which ships in JX_HOME/config from JDX 5.32 / the Gilhari image after 0.8.12.
+# Step 12 writes it into JX_HOME/config if an older install lacks it, and passes a
+# DDL config that writes no keyword for nullable columns (built into JDX 5.32).
+_DATABRICKS_METADATA_JDX = "jdxMetadata_databricks.jdx"
+_DATABRICKS_METADATA_JDX_TEXT = """JDX_DATABASE jdxMetadata
+;
+CLASS com.softwaretree.jdx.jdxMetadata TABLE jdxMetadata
+   PRIMARY_KEY jdxORMId
+   SQLMAP FOR jdxORMId SQLTYPE STRING
+   SQLMAP FOR jdxTimestamp SQLTYPE STRING
+   SQLMAP FOR jdxMetaVersionId SQLTYPE STRING
+   SQLMAP FOR jdxMetaFileName SQLTYPE STRING NULLABLE
+   SQLMAP FOR jdxMetaInfo SQLTYPE STRING NULLABLE
+REM Databricks: STRING instead of varchar/text (Databricks has no TEXT type).
+REM NULLABLE columns need a JDX build whose DDL writes no keyword for nullable
+REM columns on JDX_DBTYPE=DATABRICKS (an explicit "NULL" is a PARSE_SYNTAX_ERROR).
+REM With an older JDX, pass -DJDX_DDL_CONFIG=<file with "jdx.nullable NONE">.
+;
+REM
+CLASS com.softwaretree.jdx.jdxMetaSequence TABLE jdxSequence
+    PRIMARY_KEY jdxORMId seqName
+    SQLMAP FOR jdxORMId SQLTYPE STRING
+    SQLMAP FOR seqName SQLTYPE STRING
+;
+REM
+"""
+_DATABRICKS_DDL_CONFIG_TEXT = (
+    ";; Written by orm_skyway.py for Phase 1 Step 12 on Databricks (1.0.40).\n"
+    ";; Databricks SQL: columns are nullable by default and only NOT NULL is accepted.\n"
+    "jdx.nullable               NONE\n"
+    "jdx.max_ddlname_len        255\n"
+)
+_DATABRICKS_METADATA_MANUAL_SQL = (
+    "CREATE TABLE jdxMetadata (jdxORMId STRING NOT NULL, jdxMetaInfo STRING, jdxTimestamp STRING NOT NULL, "
+    "jdxMetaVersionId STRING NOT NULL, jdxMetaFileName STRING, "
+    "CONSTRAINT JDX_PK_jdxMetadata PRIMARY KEY (jdxORMId));\n"
+    "CREATE TABLE jdxSequence (maxIncrement INT NOT NULL, jdxORMId STRING NOT NULL, seqName STRING NOT NULL, "
+    "startingValue INT NOT NULL, nextValue INT NOT NULL, "
+    "CONSTRAINT JDX_PK_jdxSequence PRIMARY KEY (jdxORMId, seqName));"
+)
+
+
+def _prepare_databricks_metacreate(cfg: dict, jdx_path: Path):
+    """1.0.40: for Step 12 on Databricks, returns (jdx_for_metacreate, extra_jvm_args,
+    temp_files). Makes sure jdxMetadata_databricks.jdx is in JX_HOME/config (written
+    there if missing, e.g. with JDX 5.31) and writes a temporary DDL config with
+    jdx.nullable NONE (JDX 5.31 writes "NULL" for nullable columns otherwise)."""
+    temp_files = []
+    meta_dir = Path(cfg["jx_home"]) / "config"
+    meta_file = meta_dir / _DATABRICKS_METADATA_JDX
+    if not meta_file.is_file():
+        try:
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            meta_file.write_text(_DATABRICKS_METADATA_JDX_TEXT, encoding="utf-8")
+            info(f"Databricks: wrote {meta_file} (JDX metadata tables with Databricks types).")
+        except OSError as ex:
+            warn(f"Databricks: could not write {meta_file} ({ex}); Step 12 will fail unless the file "
+                 "is added there.")
+    else:
+        verbose_info(f"Databricks: using {meta_file} for the metadata tables.")
+
+    tmp = cfg["project_root"] / ".tmp_helper"
+    tmp.mkdir(parents=True, exist_ok=True)
+    ddl_cfg = tmp / "JDXDDL_databricks.config"
+    ddl_cfg.write_text(_DATABRICKS_DDL_CONFIG_TEXT, encoding="utf-8")
+    temp_files.append(ddl_cfg)
+    return jdx_path, [f"-DJDX_DDL_CONFIG={ddl_cfg.resolve()}"], temp_files
 
 
 def ensure_jdxmetadata_via_jdxschema(cfg: dict, jdx_path: Path, all_tables: list):
@@ -1621,14 +1704,19 @@ def ensure_jdxmetadata_via_jdxschema(cfg: dict, jdx_path: Path, all_tables: list
         ".",
     )
 
+    _meta_jdx, _extra_jvm, _temp_files = jdx_path, [], []
+    if cfg.get("url_db_type") == "DATABRICKS":
+        _meta_jdx, _extra_jvm, _temp_files = _prepare_databricks_metacreate(cfg, jdx_path)
+
     cmd = _java_cmd_prefix(cfg) + [
         f"-DJX_HOME={jx_home}",
+        *_extra_jvm,
         "-cp", cp,
         "com.softwaretree.jdxtools.JDXSchema",
         "-metaForceCreate",
         f"-DEBUG{cfg['jdx_debug_level']}",
         "-IGNORE_WARNINGS",
-        str(jdx_path.resolve()),
+        str(_meta_jdx.resolve()),
     ]
     verbose_info(f"Command: {' '.join(cmd)}")
     # Show JDXSchema output in verbose mode, OR whenever a non-default (more
@@ -1637,8 +1725,15 @@ def ensure_jdxmetadata_via_jdxschema(cfg: dict, jdx_path: Path, all_tables: list
     # of --verbose (which controls orm_skyway.py's own progress reporting,
     # a different thing). Otherwise setting --jdx-debug-level to a low value
     # reaches JDXSchema correctly but produces no visible output at all.
-    ret = subprocess.run(cmd, cwd=str(root), text=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        ret = subprocess.run(cmd, cwd=str(root), text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    finally:
+        for _f in _temp_files:
+            try:
+                _f.unlink()
+            except OSError:
+                pass
     _print_jdx_output(cfg, ret.stdout)
 
     # H12: JDXSchema may exit 0 even on fatal errors — check output too
@@ -1660,6 +1755,12 @@ def ensure_jdxmetadata_via_jdxschema(cfg: dict, jdx_path: Path, all_tables: list
             error("  JDXMetadata only has to be created once; afterwards a read-only user can run Phase 1 "
                   "and the service. If that user does not own the tables, it also needs synonyms (or "
                   "schema-qualified names) for them.")
+        if cfg.get("url_db_type") == "DATABRICKS":
+            # 1.0.40: the tables only have to exist; they can be created by hand.
+            _schema = cfg.get("effective_schema") or "<schema>"
+            error(f"  Databricks: you can create the two tables yourself (SQL Editor, schema {_schema}), "
+                  "then run Phase 1 again; it skips this step when JDXMetadata exists:")
+            print("\n".join("      " + _l for _l in _DATABRICKS_METADATA_MANUAL_SQL.splitlines()))
         sys.exit(1)
     info("JDXMetadata table created successfully.")
 
@@ -1850,8 +1951,9 @@ def review_class_names(selected_tables: list) -> dict:
 # writes (round 28b §2). Read by JDX's DatabaseInfo as its own mapping-file
 # line, which needs a JDX build with that change (after 5.30). On older JDX
 # the Gilhari start-up path appends unknown mapping-file keys to the JDBC URL,
-# which the CData driver rejects, so it is opt-in until then:
-#   "excel_connection_per_operation": true   (or --excel-connection-per-operation)
+# which the CData driver rejects. Opt-in in 1.0.39; on by default since 1.0.40
+# (Gilhari 0.8.12 / JDX 5.31). Off: "excel_connection_per_operation": false
+# (or --no-excel-connection-per-operation).
 _EXCEL_CONNECTION_PER_OPERATION_LINE = "JDX_USE_EXTERNAL_TX_MANAGER YES"
 
 
@@ -3094,6 +3196,21 @@ def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
             f"# File-based database: NOT embedded -- mounted at runtime via -v flag.",
             f"# See run_docker_app.cmd / run_docker_app.sh for the mount command.",
         ]
+    if cfg.get("url_db_type") == "EXCEL":
+        # 1.0.40 (Excel round 28c): each JDX operation opens its own workbook
+        # connection, and the CData driver keeps and saves a private copy of the
+        # workbook per connection; concurrent writes corrupted the file. Gilhari
+        # runs its asynchronous JDX calls on Node's libuv thread pool, so one
+        # thread serializes them (20/20 and 50/50 parallel writes correct).
+        # The /sync endpoints run on Node's main thread and are not covered.
+        _dockerfile_lines += [
+            f"",
+            f"# Excel: one JDX operation at a time (concurrent workbook saves corrupt the file).",
+            f"# Use either the async or the /sync endpoints against this service, not both at once.",
+            f"ENV UV_THREADPOOL_SIZE=1",
+        ]
+        info("Excel: the service image sets UV_THREADPOOL_SIZE=1, so requests are handled one at a time "
+             "(concurrent writes corrupt the workbook). Don't mix the async and /sync endpoints.")
     _dockerfile_lines += [
         f"",
         f"EXPOSE {service_port}",
@@ -3367,12 +3484,20 @@ def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
         # /orm_skyway.env as an option, cannot open the file and the warning
         # always fires (found on Windows, 1.0.36 testing). docker accepts both.
         _env_file_rel_win = _env_file_rel.replace('/', '\\')
+        # 1.0.41: the consequence depends on the variable. A missing user/password stops the
+        # service at start-up; a missing connection property (JDX_DB_PROP_*) may not: e.g. a
+        # CData runtime key gives a healthy service whose data requests fail (Splunk round 29, §12).
+        def _missing_effect(_v):
+            if _v.startswith("JDX_DB_PROP_"):
+                return ("the connection will lack this property; depending on the driver the service "
+                        "stops at start-up or starts but its data requests fail.")
+            return "the service will not be able to log in to the database and will stop at start-up."
         _creds_warn_cmd = "".join(
-            f'findstr /R /C:"^{_v}=." "{_env_file_rel_win}" >nul 2>&1 || if not defined {_v} echo WARNING: {_v} is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up.\r\n'
+            f'findstr /R /C:"^{_v}=." "{_env_file_rel_win}" >nul 2>&1 || if not defined {_v} echo WARNING: {_v} is set neither in {_env_file_rel} nor in the environment -- {_missing_effect(_v)}\r\n'
             for _v in _env_vars
         )
         _creds_warn_sh = "".join(
-            f'if [ -z "${_v}" ] && ! grep -Eq "^{_v}=.+" "{_env_file_rel}" 2>/dev/null; then echo "⚠ {_v} is set neither in {_env_file_rel} nor in the environment -- the service will not be able to log in to the database and will stop at start-up."; fi\n'
+            f'if [ -z "${_v}" ] && ! grep -Eq "^{_v}=.+" "{_env_file_rel}" 2>/dev/null; then echo "⚠ {_v} is set neither in {_env_file_rel} nor in the environment -- {_missing_effect(_v)}"; fi\n'
             for _v in _env_vars
         )
 
@@ -3662,13 +3787,18 @@ def build_arg_parser():
                    help="Comma-separated JDBC connection property names (e.g. OAuth2Secret) whose values the "
                         "Gilhari container gets from JDX_DB_PROP_<name> environment variables instead of the "
                         "image: removed from the URL in the .docker.jdx, added to gilhari/orm_skyway.env and "
-                        "run_docker_app. Needs a JDX build after 5.30. Config file: "
+                        "run_docker_app. Needs JDX 5.31 / Gilhari 0.8.12 or later. Config file: "
                         "\"env_connection_properties\": [\"OAuth2Secret\"]")
-    p.add_argument("--excel-connection-per-operation", action="store_true",
-                   help="Excel (CData driver) only: write JDX_USE_EXTERNAL_TX_MANAGER YES into the ORM "
-                        "specification, so JDX opens the workbook for each operation and closes it "
-                        "afterwards (sees outside edits; no second in-memory copy overwriting writes). "
-                        "Needs a JDX build after 5.30. Config file: \"excel_connection_per_operation\": true")
+    p.add_argument("--excel-connection-per-operation", dest="excel_connection_per_operation",
+                   action="store_true", default=None,
+                   help="Excel (CData driver) only, on by default since 1.0.40: write "
+                        "JDX_USE_EXTERNAL_TX_MANAGER YES into the ORM specification, so JDX opens the workbook "
+                        "for each operation and closes it afterwards (sees outside edits). Needs Gilhari "
+                        "0.8.12 / JDX 5.31 or later. Config file: \"excel_connection_per_operation\": true")
+    p.add_argument("--no-excel-connection-per-operation", dest="excel_connection_per_operation",
+                   action="store_false",
+                   help="Excel only: don't write the connection-per-operation line (for an older Gilhari "
+                        "image). Config file: \"excel_connection_per_operation\": false")
     p.add_argument("--docker-network", help="Docker network for the service container. Default: none (Docker's "
                                              "default bridge) unless --docker-mac-address is set, in which case "
                                              "a per-service network named <docker_image_name>-net is created and "
@@ -4017,9 +4147,9 @@ def _excel_fixup_jdx(cfg: dict, jdx_path: Path):
         warn(f"Excel: class {cls} uses the driver's RowId pseudo-column as its primary key. "
              f"Added 'RDBMS_GENERATED RowId' to {jdx_path.name} so that inserts leave RowId to the driver.")
     if changed:
-        warn("  Phase 2: RowId is the row's position in the sheet and can change when rows are inserted "
-             "or deleted. If the sheet has a column with unique values, make it the key "
-             "(e.g. 'PRIMARY_KEY ID') and keep 'RDBMS_GENERATED RowId', then recompile.")
+        warn("  Next, before Phase 3: RowId is the row's position in the sheet and can change when rows "
+             "are inserted or deleted. If the sheet has a column with unique values, edit the .jdx to make "
+             "it the key (e.g. 'PRIMARY_KEY ID') and keep 'RDBMS_GENERATED RowId'. No recompile is needed.")
 
 
 def run_phase1(cfg: dict, args) -> tuple:
@@ -5347,7 +5477,14 @@ def main():
             "verbose":           "verbose",
         }
         for json_key, arg_dest in key_map.items():
-            if json_key in file_cfg and not getattr(args, arg_dest, None):
+            if json_key not in file_cfg:
+                continue
+            if json_key == "excel_connection_per_operation":
+                # 1.0.40: tri-state (None = default on); a CLI flag in either
+                # direction wins over the config file.
+                if getattr(args, arg_dest, None) is None:
+                    setattr(args, arg_dest, file_cfg[json_key])
+            elif not getattr(args, arg_dest, None):
                 setattr(args, arg_dest, file_cfg[json_key])
 
     # Set verbose mode — CLI --verbose flag or "verbose": true in config file
