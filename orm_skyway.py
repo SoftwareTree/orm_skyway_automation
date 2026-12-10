@@ -68,8 +68,8 @@ import sys
 import textwrap
 from pathlib import Path
 
-__version__ = "1.0.41"
-# Regenerated: 2026-12-04 7:30 PM PST
+__version__ = "1.0.42"
+# Regenerated: 2026-12-09 11:30 PM PST
 # This timestamp updates on every regeneration of this file, independent of
 # __version__ above -- __version__ is bumped manually, only once a change has
 # been verified, so multiple regenerations can share the same version number
@@ -705,6 +705,17 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
           and _jdbc_url_property(cfg["jdbc_url"], "AuthMech").strip() == "11"):
         _creds_required = False
     cfg["_creds_required"] = _creds_required
+    # 1.0.42: key-pair or token authentication needs a user but no password
+    # (Snowflake authenticator=snowflake_jwt with private_key_file; I1's
+    # Snowflake run had to supply a placeholder db_password). JDX gets the
+    # noPassword placeholder, which these drivers ignore.
+    _password_required = _creds_required
+    _pwless = _passwordless_auth_property(cfg["jdbc_url"], getattr(args, "env_connection_properties", None))
+    if _creds_required and _pwless:
+        _password_required = False
+        if phase1_needed:
+            info(f"No database password needed: the connection uses {_pwless}.")
+    cfg["_password_required"] = _password_required
 
     # Some drivers (e.g. CData: jdbc:splunk:User=...;Password=...;...) carry the
     # credentials inside the JDBC URL itself. If db_user / db_password are not set
@@ -746,12 +757,12 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
 
         if args.db_password is not None:
             cfg["db_password"] = args.db_password
-            if _YES and not cfg["db_password"] and _creds_required:
+            if _YES and not cfg["db_password"] and _password_required:
                 error("--yes mode: db_password is required for this database type but is blank in config.")
                 error("  Set db_password in the config file or via --db-password.")
                 sys.exit(1)
-        elif not _creds_required:
-            cfg["db_password"] = ""  # SQLite, Excel, Databricks OAuth — no credentials needed
+        elif not _password_required:
+            cfg["db_password"] = ""  # SQLite, Excel, Databricks OAuth, key-pair/token auth — no password needed
         elif _YES:
             error("--yes mode: db_password is required for this database type but is not set in config.")
             error("  Set db_password in the config file or via --db-password.")
@@ -1093,6 +1104,26 @@ def collect_inputs(args, phase: str = "1+3") -> dict:
     if cfg["docker_hostname"]:
         verbose_info(f"Docker container hostname (pinned): {cfg['docker_hostname']}")
 
+    # 1.0.42: extra bind mounts for the service container, e.g. a Snowflake
+    # key folder ["C:/keys:/keys:ro"]; written into run_docker_app as -v flags.
+    # A list or a comma-separated string of host_path:container_path[:options].
+    _dem = getattr(args, "docker_extra_mounts", None) or []
+    if isinstance(_dem, str):
+        _dem = [t.strip() for t in _dem.split(",") if t.strip()]
+    cfg["docker_extra_mounts"] = []
+    for _m in _dem:
+        _m = str(_m).strip()
+        if not _m:
+            continue
+        # A Windows host path starts with a drive letter (C:/keys or C:\\keys); skip it.
+        _rest = _m[2:] if (len(_m) > 2 and _m[0].isalpha() and _m[1] == ":" and _m[2] in "/\\") else _m
+        if '"' in _m or ":" not in _rest:
+            error(f"docker_extra_mounts: {_m!r} is not a host_path:container_path[:options] pair.")
+            sys.exit(1)
+        cfg["docker_extra_mounts"].append(_m)
+    if cfg["docker_extra_mounts"]:
+        info("Extra mounts for the service container: " + ", ".join(cfg["docker_extra_mounts"]))
+
     # Docker network for the service container. A pinned MAC address is shared
     # by every service built for the same node-locked license, and two
     # containers with the same MAC on ONE Docker network lose connections
@@ -1269,6 +1300,24 @@ def _jdbc_url_property(url: str, name: str) -> str:
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
         val = val[1:-1]
     return val
+
+
+def _passwordless_auth_property(url: str, env_props) -> str:
+    """1.0.42: returns a short description (e.g. "private_key_file") when the JDBC URL
+    or env_connection_properties select an authentication that needs no password:
+    Snowflake key-pair (private_key_file / private_key_base64) or a non-password
+    authenticator (snowflake_jwt, oauth, externalbrowser, ...). Returns "" otherwise.
+    An authenticator given as an Okta URL (https://...) still uses a password."""
+    if isinstance(env_props, str):
+        env_props = [t.strip() for t in env_props.split(",") if t.strip()]
+    _names = {str(n).strip().lower() for n in (env_props or [])}
+    for _p in ("private_key_file", "private_key_base64"):
+        if _jdbc_url_property(url, _p).strip() or _p in _names:
+            return _p
+    _auth = _jdbc_url_property(url, "authenticator").strip().lower()
+    if _auth and _auth not in ("snowflake", "username_password_mfa") and not _auth.startswith("http"):
+        return f"authenticator={_auth}"
+    return ""
 
 
 def _append_jdbc_url_property(url: str, name: str, value: str) -> str:
@@ -3049,7 +3098,9 @@ def _container_env_vars(cfg: dict) -> list:
     _vars = []
     if cfg.get("credentials_via_env", False) and cfg.get("_creds_required",
                                                           cfg.get("url_db_type") != "SQLITE"):
-        _vars += ["JDX_DB_USER", "JDX_DB_PASSWORD"]
+        _vars += ["JDX_DB_USER"]
+        if cfg.get("_password_required", True):  # 1.0.42: not for key-pair/token auth
+            _vars += ["JDX_DB_PASSWORD"]
     _vars += ["JDX_DB_PROP_" + n for n in (cfg.get("env_connection_properties") or [])]
     return _vars
 
@@ -3363,6 +3414,10 @@ def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
         _ma = _db_info["mount_arg"]
         _mount_flag_cmd = f" -v \"{_ma}\""
         _mount_flag_sh  = f" -v \"{_ma}\""
+    # 1.0.42: docker_extra_mounts (e.g. a key folder for Snowflake key-pair auth)
+    for _xm in cfg.get("docker_extra_mounts") or []:
+        _mount_flag_cmd += f" -v \"{_xm}\""
+        _mount_flag_sh  += f" -v \"{_xm}\""
 
     # --hostname defaults to the image name for stability across runs (Docker
     # otherwise assigns a new semi-random hostname per container), but is
@@ -3642,6 +3697,12 @@ def write_gilhari_artifacts(cfg: dict, config_path: Path, class_names: list):
             docker_built = True
         else:
             error("docker build failed (see output above).")
+            if _running_in_docker():
+                # 1.0.42: e.g. "failed to export layer ... lease does not exist" (containerd),
+                # seen on Docker Desktop for builds started from ORM_Skyway's container.
+                warn("If the error mentions 'lease does not exist' or exporting a layer, it comes from "
+                     "Docker's build engine, not from the project. Build on the host instead:")
+                warn(f"    {GILHARI_DIR}\\build.cmd   (Windows)    ./{GILHARI_DIR}/build.sh   (macOS / Linux)")
     else:
         info(f"Skipping docker build — run {GILHARI_DIR}/build.cmd / build.sh manually when ready.")
 
@@ -3783,6 +3844,12 @@ def build_arg_parser():
                                                  "Required together with --docker-hostname above. When set, "
                                                  "the container also gets its own Docker network (see "
                                                  "--docker-network).")
+    p.add_argument("--docker-extra-mounts",
+                   help="Comma-separated extra bind mounts for the service container, written into "
+                        "run_docker_app as -v flags: host_path:container_path[:ro], e.g. C:/keys:/keys:ro "
+                        "for a Snowflake key file (private_key_file=/keys/rsa_key.p8 in the URL). Use an "
+                        "absolute host path. Phase 1 in ORM_Skyway's own container uses "
+                        "ORM_SKYWAY_EXTRA_MOUNT instead. Config file: \"docker_extra_mounts\": [\"C:/keys:/keys:ro\"]")
     p.add_argument("--env-connection-properties",
                    help="Comma-separated JDBC connection property names (e.g. OAuth2Secret) whose values the "
                         "Gilhari container gets from JDX_DB_PROP_<name> environment variables instead of the "
@@ -4152,6 +4219,37 @@ def _excel_fixup_jdx(cfg: dict, jdx_path: Path):
              "it the key (e.g. 'PRIMARY_KEY ID') and keep 'RDBMS_GENERATED RowId'. No recompile is needed.")
 
 
+def _warn_classes_without_db_primary_key(jdx_path: Path):
+    """1.0.42: warn about classes whose table has no primary key in the database
+    (JDX writes DB_PRIMARY_KEY_EXISTS FALSE and makes every usable column part of
+    PRIMARY_KEY). Seen with Snowflake CTAS tables (I1, Dec 2026)."""
+    import re as _re
+    try:
+        text = jdx_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return
+    found, cls = [], None
+    for ln in text.splitlines():
+        st = ln.strip()
+        m = _re.match(r'^CLASS\s+\.?([\w.$]+)\s+TABLE\b', st)
+        if m:
+            cls = m.group(1)
+            continue
+        if cls and st.startswith(";"):
+            cls = None
+        elif cls and _re.match(r'^DB_PRIMARY_KEY_EXISTS\s+FALSE\b', st, _re.IGNORECASE):
+            found.append(cls)
+    if not found:
+        return
+    _shown = ", ".join(found[:10]) + (f" ... and {len(found) - 10} more" if len(found) > 10 else "")
+    warn(f"{len(found)} table(s) have no primary key in the database: {_shown}.")
+    warn("  For these classes JDX uses every column as the key (DB_PRIMARY_KEY_EXISTS FALSE): every row is "
+         "returned as its own object, getObjectById and per-object update/delete are not available, and "
+         "there are no relationships to or from them.")
+    warn(f"  If a column (or combination) is unique, set PRIMARY_KEY to it in {jdx_path.name} in Phase 2 and "
+         "remove the DB_PRIMARY_KEY_EXISTS FALSE line, or declare the key in the database and rerun Phase 1.")
+
+
 def run_phase1(cfg: dict, args) -> tuple:
     """
     Runs steps 1a-1g:
@@ -4228,6 +4326,8 @@ def run_phase1(cfg: dict, args) -> tuple:
             # 1e - copy .revjdx -> .jdx
             jdx_path = copy_revjdx_to_jdx(config_path)
             cfg["jdx_path"] = jdx_path
+            if jdx_path.is_file():
+                _warn_classes_without_db_primary_key(jdx_path)
             if cfg.get("url_db_type") == "EXCEL" and jdx_path.is_file():
                 _excel_fixup_jdx(cfg, jdx_path)
             elif cfg.get("url_db_type") == "DATABRICKS" and jdx_path.is_file():
@@ -5472,6 +5572,7 @@ def main():
             "gilhari_base_image": "gilhari_base_image",
             "docker_mac_address": "docker_mac_address",
             "docker_hostname":   "docker_hostname",
+            "docker_extra_mounts": "docker_extra_mounts",
             "docker_network":    "docker_network",
             "jdx_debug_level":   "jdx_debug_level",
             "verbose":           "verbose",

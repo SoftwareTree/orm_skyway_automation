@@ -200,6 +200,19 @@ In Snowflake, the database, schema, and warehouse are all specified as URL param
 
 See [Snowflake JDBC driver documentation](https://docs.snowflake.com/en/developer-guide/jdbc/jdbc) for driver download and setup instructions.
 
+**Key-pair authentication (1.0.42).** With `private_key_file=...` (or `authenticator=snowflake_jwt`) in the URL, set `db_user` to the Snowflake user and leave `db_password` empty: no password is asked for. Keep the key's passphrase out of files with `"env_connection_properties": ["private_key_pwd"]` (the container then reads `JDX_DB_PROP_private_key_pwd` from `gilhari/orm_skyway.env`). The key file must be visible inside both containers:
+
+- Phase 1 in ORM_Skyway's container: `set ORM_SKYWAY_EXTRA_MOUNT=C:\keys:/keys:ro` before `run_orm_skyway.cmd` (see [Docker mode](docker_mode.md));
+- the service container: `"docker_extra_mounts": ["C:/keys:/keys:ro"]`, which `run_docker_app` passes to `docker run`.
+
+```json
+"jdbc_url":   "jdbc:snowflake://myaccount.snowflakecomputing.com/?db=mydb&schema=myschema&warehouse=mywarehouse&private_key_file=/keys/rsa_key.p8",
+"db_user":    "ORMCP_SVC",
+"db_password": "",
+"env_connection_properties": ["private_key_pwd"],
+"docker_extra_mounts": ["C:/keys:/keys:ro"]
+```
+
 **CockroachDB** *(✅ Verified — PostgreSQL interface)*
 
 PostgreSQL-compatible. Use the standard PostgreSQL JDBC driver and follow the same `db_schema` guidance as PostgreSQL.
@@ -395,6 +408,7 @@ The generated `config/<n>.config` file also includes a `JDX_METADATA_FILE` direc
 | `docker_hostname` | Fixed host name for the container (`docker run --hostname`). Default: the Docker image name. Needed for node-locked driver licences — see [Node-locked JDBC drivers](#node-locked-jdbc-drivers-cdata-hostname-mac-address-and-docker-network) below. |
 | `docker_mac_address` | Fixed MAC address for the container (`docker run --mac-address`), e.g. `02:42:ac:11:00:02`. No default (Docker assigns a random MAC on every run). Needed for node-locked driver licences; when set, the container also gets its own Docker network (see `docker_network`). |
 | `docker_network` | Docker network for the service container. Default: none (Docker's default bridge), unless `docker_mac_address` is set: then each service gets its own network, `<docker_image_name>-net`. Set a name to share a network deliberately (e.g. with your database or ORMCP container), or `bridge` to use Docker's default bridge even with a MAC address. `run_docker_app` creates the network if it does not exist. |
+| `docker_extra_mounts` | Extra bind mounts for the service container, written into `run_docker_app` as `-v` flags (1.0.42): a list of `host_path:container_path[:ro]`, e.g. `["C:/keys:/keys:ro"]` for a Snowflake key file. Use an absolute host path. For Phase 1 in ORM_Skyway's own container, use `ORM_SKYWAY_EXTRA_MOUNT`. |
 | `embed_db_file_in_microservice` | Only applies to file-based databases (SQLite, H2 file mode, HSQLDB file mode, Derby embedded, Excel). Set `true` to bake the database directory into the Docker image (self-contained/shippable). Default `false` = mount the host database directory at runtime via Docker volume — recommended for development. See the SQLite section above for full details. |
 
 ### Script behaviour
