@@ -82,6 +82,8 @@ curl -s "http://localhost:80/gilhari/v1/Employee?deep=false&maxObjects=5" | pyth
 curl -s "http://localhost:80/gilhari/v1/Employee?filter=dept='Engineering'" | python -m json.tool
 ```
 
+A filter uses the attribute names of the object model (as in the `.jdx` and `getObjectModelSummary`), not database column names. It may also use path expressions through relationships (`thisObject.<relationship>.<attribute>`), literals, comparison and arithmetic operators, and common SQL functions. Anything else, such as a column that isn't mapped, another table, a subquery or a second statement, is rejected with HTTP 400 and a message starting `Filter rejected:` (Gilhari 0.8.15 and later).
+
 **Look up by primary key via `getObjectById`:** this is a genuinely distinct endpoint from the filtered query above, not just a shorthand for it — it goes through a different internal code path (a cached, reusable prepared statement, versus a fresh statement per filtered query). If you're specifically testing primary-key lookups, exercise this endpoint directly rather than assuming a filtered query on the primary key column is equivalent:
 ```bat
 curl -s "http://localhost:80/gilhari/v1/Employee/getObjectById?filter=empId=1" | python -m json.tool

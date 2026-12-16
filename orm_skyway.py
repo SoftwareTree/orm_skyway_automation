@@ -68,8 +68,8 @@ import sys
 import textwrap
 from pathlib import Path
 
-__version__ = "1.0.42"
-# Regenerated: 2026-12-09 11:30 PM PST
+__version__ = "1.0.43"
+# Regenerated: 2026-12-15 9:30 PM PST
 # This timestamp updates on every regeneration of this file, independent of
 # __version__ above -- __version__ is bumped manually, only once a change has
 # been verified, so multiple regenerations can share the same version number

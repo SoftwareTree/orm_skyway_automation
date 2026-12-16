@@ -213,6 +213,10 @@ See [Snowflake JDBC driver documentation](https://docs.snowflake.com/en/develope
 "docker_extra_mounts": ["C:/keys:/keys:ro"]
 ```
 
+**Least privilege.** Give the service's Snowflake user a role with `SELECT` only on the mapped tables (or views) and on the two JDX tables (`JDXMETADATA`, `JDXSEQUENCE`). Every role also inherits `PUBLIC`, so check `SHOW GRANTS TO ROLE PUBLIC`: on a trial account, for example, `PUBLIC` can read `SNOWFLAKE_SAMPLE_DATA`, which an administrator can remove with `REVOKE IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE_SAMPLE_DATA FROM ROLE PUBLIC`.
+
+**Checking that the service reaches Snowflake.** After the health check, run one data call (e.g. a `getAggregate` COUNT) and look for it in Snowflake's Query History under the service's user. Turn off "Hide queries that don't consume credits"; otherwise the query may not be listed.
+
 **CockroachDB** *(✅ Verified — PostgreSQL interface)*
 
 PostgreSQL-compatible. Use the standard PostgreSQL JDBC driver and follow the same `db_schema` guidance as PostgreSQL.

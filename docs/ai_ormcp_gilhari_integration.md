@@ -16,7 +16,7 @@ Instead of exposing raw SQL or generic REST calls, ORMCP gives the AI agent a cu
 
 - **Improves reasoning clarity** — the agent sees meaningful domain objects, not raw relational structure
 - **Reduces token usage** — shaped, scoped JSON objects rather than verbose SQL result sets
-- **Establishes a governance boundary** — the agent can only see and operate on what your `.jdx` ORM spec exposes; sensitive columns you removed in Phase 2 stay invisible
+- **Establishes a governance boundary** — the agent can only see and operate on what your `.jdx` ORM spec exposes; sensitive columns you removed in Phase 2 stay invisible, and (since Gilhari 0.8.15) a filter cannot name them either
 - **Read-only by default** — with `READONLY_MODE=True` (the default since ormcp-server 0.6.8) the agent gets query tools only; set `READONLY_MODE=False` to add the write tools
 
 The `model_overview` you provided during Phase 1 is embedded in the ORM spec and read by ORMCP at startup, giving the AI agent immediate semantic context about your domain.

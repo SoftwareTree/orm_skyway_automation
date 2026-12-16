@@ -44,7 +44,7 @@ If the column name contains characters other than letters, digits and `_`, rever
 SQLMAP FOR eventType COLUMN_NAME "tag::eventtype"
 ```
 
-**Hide sensitive columns** — remove attributes like `salary`, `ssn`, or `password_hash` entirely. The AI agent will never see columns that are not mapped in the `.jdx`. This is your governance boundary.
+**Hide sensitive columns** — remove attributes like `salary`, `ssn`, or `password_hash` entirely. The AI agent will never see columns that are not mapped in the `.jdx`. Since Gilhari 0.8.15, filters are limited to mapped attributes too, so a filter that names a removed column is rejected. This is your governance boundary.
 
 Also remove SQLMAP specifications, if any, for the corresponding attributes/columns.
 
