@@ -1,6 +1,6 @@
 # Configuration File Reference
 
-_Last updated: 2026-10-11 9:06 PM PDT_
+_Last updated: 2026-12-17 9:50 PM PST_
 
 ← [README](../README.md)
 
@@ -347,7 +347,7 @@ ORM_Skyway includes implicit support for other file-based databases. The same Do
 
 **GENERIC mode — connecting to any JDBC data source**
 
-If your database isn't one of the types above, `db_type: "GENERIC"` lets you connect to **any** JDBC-compliant data source — including ones ORM_Skyway has never heard of — without any code changes. When `JDX_DBTYPE=GENERIC` is set, JDX passes every non-JDX-internal property straight through to the JDBC driver, with no whitelist filtering. JDX's own internal keys (`JDX_DBTYPE`, `DEBUG_LEVEL`, `JDX_ORMFile`, etc.) are automatically excluded from what gets forwarded, so they never leak into the driver's connection properties.
+If your database isn't one of the types above, `db_type: "GENERIC"` lets you connect to **any** JDBC-compliant data source — including ones ORM_Skyway has never heard of — without any code changes. JDX passes every non-JDX-internal property straight through to the JDBC driver, with no whitelist filtering. Since Gilhari 0.8.16 (JDX 5.35) this holds for every `db_type`; earlier versions did it only for `GENERIC` and dropped properties they didn't know for the other types. JDX's own internal keys (`JDX_DBTYPE`, `DEBUG_LEVEL`, `JDX_ORMFile`, etc.) are automatically excluded from what gets forwarded, so they never leak into the driver's connection properties.
 
 ```json
 "db_type":           "GENERIC",
@@ -374,6 +374,8 @@ Any driver-specific properties your database needs can go directly in `jdbc_url`
 | Query string | `jdbc:db://host/db?key=val&key2=val2` | Stay embedded in the URL string; the driver parses them itself |
 
 Both work — use whichever format your specific JDBC driver expects.
+
+Since Gilhari 0.8.16 (JDX 5.35), the service's start-up log names the properties passed to the driver (names only, never values), e.g. `JDX Info: connection properties passed to the JDBC driver: [apiKey, timeout]`.
 
 **Limitations of GENERIC mode:**
 - DDL generation uses generic SQL types, which may not match your database's actual type system — you may need to manually adjust types in the generated `.jdx` file.

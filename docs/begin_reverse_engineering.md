@@ -1,6 +1,6 @@
 # Phase 1 — Reverse Engineering
 
-_Last updated: 2026-10-11 9:06 PM PDT_
+_Last updated: 2026-12-17 9:50 PM PST_
 
 **Goal:** Connect to your existing database, select the tables you care about, and automatically generate a JSON object model and (JDX) ORM mapping specification.
 
@@ -60,7 +60,7 @@ For each selected table, the script proposes an object model class name (convert
 The class name you choose becomes the REST URL segment in Phase 3 (e.g. `Customer` → `GET /gilhari/v1/Customer`).
 
 ### Step 6 — JDXMetadata table
-JDX requires a `JDXMetadata` table to track the object model at runtime. If it is absent when Gilhari starts, JDX may attempt to recreate the schema from scratch — destroying your existing data.
+JDX requires a `JDXMetadata` table to track the object model at runtime. If it is absent when Gilhari 0.8.15 (JDX 5.34) or earlier starts, JDX treats the database as new and drops and re-creates the mapped tables — destroying your existing data. Since Gilhari 0.8.16 (JDX 5.35), a service started without `jdx_force_create_schema` keeps mapped tables that already exist: it creates only `JDXMetadata` and `JDXSequence` and logs a warning naming the tables it kept. Phase 1 still creates `JDXMetadata`, so the service starts cleanly with any Gilhari version.
 
 The script handles this automatically after compiling the model classes (compilation is required because `JDXSchema` validates the ORM mapping file against the compiled classes on startup):
 

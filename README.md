@@ -6,7 +6,7 @@ Copyright (c) 2025 SoftwareTree, Inc. All Rights Reserved.
 
 # Make Your Database AI-Ready — Automatically
 
-_Last updated: 2026-10-04 3:30 PM PDT_
+_Last updated: 2026-12-17 9:50 PM PST_
 
 **Your business data is already in databases. The missing piece is making it accessible to AI.**
 
@@ -22,7 +22,7 @@ No new database. No data migration. No custom API development. And because you c
 
 > **For developers:** Your relational database. AI-ready in one command.
 >
-> ORM_Skyway reverse-engineers any existing relational database into a curated JSON object model (using JDX), packages it as a RESTful microservice (using Gilhari), and connects it to AI agents via MCP (using ORMCP) — automatically. Instead of raw SQL or generic REST, AI agents get a curated, object-oriented view of your domain data. Shaped JSON objects keep token usage low. Sensitive columns removed from the ORM spec stay invisible to the agent. The `.jdx` mapping file is your governance boundary.
+> ORM_Skyway reverse-engineers any existing relational database into a curated JSON object model (using JDX), packages it as a RESTful microservice (using Gilhari), and connects it to AI agents via MCP (using ORMCP) — automatically. Instead of raw SQL or generic REST, AI agents get a curated, object-oriented view of your domain data. Shaped JSON objects keep token usage low. Sensitive columns removed from the ORM spec stay invisible to the agent, and a filter can't name them either: Gilhari checks every client filter against the mapped attributes. The `.jdx` mapping file is your governance boundary.
 >
 > MySQL, PostgreSQL, Oracle, SQLite, DB2, SQL Server, ... — one tool, one command, zero hand-written API code.
 
@@ -54,6 +54,23 @@ Your Database    ═════════════════════
 ```
 
 Each layer builds on the one below. ORM_Skyway automates the entire stack — from raw database schema to AI-ready API — in one elevated, protected pathway.
+
+---
+
+## Current versions
+
+| Component | Version | Where |
+|---|---|---|
+| ORM_Skyway | 1.0.44 | this repo; Docker image `softwaretree/orm_skyway:1.0.44` (= `:latest`) |
+| Gilhari (with JDX 5.35) | 0.8.16 | Docker image `softwaretree/gilhari:0.8.16` (= `:latest`) |
+| ORMCP | 0.7.2 | `pip install -U ormcp-server` |
+
+`python orm_skyway.py --version` prints the ORM_Skyway version; a Gilhari service's health check (`/gilhari/v1/health/check`) and its start-up log (`JDX Version: …`) show the Gilhari and JDX versions.
+
+**Recent changes**
+- **1.0.44 / Gilhari 0.8.16:** the service passes every driver setting on the `.jdx` file's `JDX_DATABASE` line (e.g. `;key=value`) to the JDBC driver, for every database type, and its start-up log lists them. A service that starts without its `JDXMetadata` table no longer drops existing tables: it creates only JDX's own metadata tables and logs a warning.
+- **1.0.43 / Gilhari 0.8.15:** client filters are checked by default: a filter may use only the object model's attribute names, paths through its relationships, literals, operators and common functions. Anything else gets HTTP 400.
+- **1.0.42:** Snowflake key-pair login without a password; `docker_extra_mounts` for the service container; a warning for tables without a primary key.
 
 ---
 
